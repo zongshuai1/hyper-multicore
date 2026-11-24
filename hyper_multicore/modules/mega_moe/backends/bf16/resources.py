@@ -52,7 +52,7 @@ class BF16Resources(_MegaMoeExecutionResources):
         spec = self.spec
         key = bucket if weight_grad_dtype is None else (bucket, weight_grad_dtype)
         if route_experts is not None:
-            if not 0 < route_experts <= spec.num_experts or route_experts % spec.ep_size:
+            if not 0 < route_experts <= self.workspace.max_experts or route_experts % spec.ep_size:
                 raise ValueError("HotReplica route geometry exceeds the shared workspace")
             spec = replace(
                 spec, num_experts=route_experts,
@@ -67,7 +67,7 @@ class BF16Resources(_MegaMoeExecutionResources):
             plan = build_mega_moe_plan(replace(spec, schedule_tokens=schedule_tokens), device, **options)
             # INT32 route bounds allow at most 25 buckets starting at 128 rows.
             # A growing partial bucket replaces its plan; backward keeps the old object.
-            if spec.num_experts != self.spec.num_experts:
+            if spec.num_experts != self.workspace.max_experts:
                 counters = 4 * mega_moe_event_capacity(spec.num_experts, spec.ep_size)
                 plan = replace(plan, event_counter_bytes=counters)
             self._plans[key] = plan

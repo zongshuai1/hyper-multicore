@@ -96,7 +96,7 @@ def _spec_workspace_bytes(
         receive_capacity=capacity,
         hidden_size=specification["hidden_size"],
         ep_size=specification["ep_size"],
-        num_experts=specification["num_experts"],
+        num_experts=specification.get("workspace_experts", specification["num_experts"]),
         compute_stages=6 if specification.get("precision") == 'mxfp8' else 3,
         dtype=dtype,
         apply_probs_before_fc2=specification.get("apply_probs_before_fc2", False),
@@ -161,6 +161,7 @@ class MegaMoeWorkspace:
     in_use: bool = False
     closing: bool = False
     used: bool = False
+    max_experts: int = 0
     event_counter_bytes: int = MIN_EVENT_CAPACITY * 4
     forward_ready_initialized: bool = False
     backward_ready_initialized: bool = False
@@ -199,7 +200,7 @@ class MegaMoeWorkspace:
             receive_capacity=receive_capacity,
             hidden_size=spec.hidden_size,
             ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
+            num_experts=max(self.max_experts, spec.num_experts),
             compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
             dtype=dtype,
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
@@ -230,7 +231,7 @@ class MegaMoeWorkspace:
             receive_capacity=current_capacity,
             hidden_size=spec.hidden_size,
             ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
+            num_experts=max(self.max_experts, spec.num_experts),
             compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
             dtype=dtype,
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
@@ -260,7 +261,7 @@ class MegaMoeWorkspace:
             receive_capacity=receive_capacity,
             hidden_size=spec.hidden_size,
             ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
+            num_experts=max(self.max_experts, spec.num_experts),
             compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
             dtype=dtype,
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
@@ -277,7 +278,7 @@ class MegaMoeWorkspace:
         self.expert_capacity = receive_capacity
         self.routed_slots = spec.routed_slots
         stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(spec.num_experts, spec.ep_size, stages) * 4
+        self.event_counter_bytes = mega_moe_event_capacity(max(self.max_experts, spec.num_experts), spec.ep_size, stages) * 4
         self.forward_ready_initialized = False
         self.backward_ready_initialized = False
 
@@ -295,7 +296,7 @@ class MegaMoeWorkspace:
             receive_capacity=receive_capacity,
             hidden_size=spec.hidden_size,
             ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
+            num_experts=max(self.max_experts, spec.num_experts),
             compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
             dtype=dtype,
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
@@ -369,7 +370,7 @@ class MegaMoeWorkspace:
             receive_capacity=requested_capacity,
             hidden_size=spec.hidden_size,
             ep_size=spec.ep_size,
-            num_experts=spec.num_experts,
+            num_experts=max(self.max_experts, spec.num_experts),
             compute_stages=6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3,
             dtype=dtype,
             apply_probs_before_fc2=spec.apply_probs_before_fc2,
@@ -380,7 +381,7 @@ class MegaMoeWorkspace:
         self.expert_capacity = requested_capacity
         self.routed_slots = spec.routed_slots
         stages = 6 if getattr(spec, "precision", "bf16") == "mxfp8" else 3
-        self.event_counter_bytes = mega_moe_event_capacity(spec.num_experts, spec.ep_size, stages) * 4
+        self.event_counter_bytes = mega_moe_event_capacity(max(self.max_experts, spec.num_experts), spec.ep_size, stages) * 4
         try:
             for field_name, allocation in allocations:
                 setattr(self, field_name, shmem.empty(

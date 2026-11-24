@@ -14,7 +14,8 @@
 # ============================================================================
 """Precision-independent workspace, lease and distributed resource ownership."""
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+import weakref
 from typing import Any
 import torch
 import torch.distributed as dist
@@ -23,6 +24,17 @@ from . import transport as moe_transport
 from .heap_manager import _WorkspaceLayout, _get_heap_manager, _workspace_layout
 from .spec import bind_mega_moe_spec
 from .workspace import MegaMoeWorkspace
+
+@dataclass
+class _WorkspaceGroup:
+    """Share serial communication storage without sharing execution plans."""
+
+    workspace: MegaMoeWorkspace
+    owners: weakref.WeakSet = field(default_factory=weakref.WeakSet)
+
+
+_WORKSPACE_GROUPS = weakref.WeakKeyDictionary()
+
 
 class _MegaMoeExecutionResources:
     """Own one shape-bound plan and workspace in the shared SHMEM lifecycle."""
@@ -49,6 +61,7 @@ class _MegaMoeExecutionResources:
         if specification.get("hot_replica"):
             from hyper_multicore.modules.hot_replica.capability import require_capability  # pylint: disable=import-outside-toplevel
             require_capability(tensor, specification["ep_group"])
+            from hyper_multicore.modules.hot_replica.mega_moe_adapter import workspace_key  # pylint: disable=import-outside-toplevel
         initial_headroom = 0
         if workspace_layout is not None:
             reservations = ((specification, workspace_layout),)
@@ -61,8 +74,15 @@ class _MegaMoeExecutionResources:
         else:
             reservations = tuple((item, _workspace_layout(item, tensor.dtype)) for item in active_specifications)
         self.heap_manager = _get_heap_manager(self.spec.ep_group, tensor)
+        key = workspace_key(specification) if specification.get("hot_replica") else None
+        self._workspace_key = key
+        groups = _WORKSPACE_GROUPS.setdefault(self.heap_manager, weakref.WeakValueDictionary()) if key is not None else None
+        self._workspace_group = groups.get(key) if key is not None else None
+        storage_specification = specification
+        if key is not None:
+            storage_specification = next(item for item, _ in reservations if workspace_key(item) == key)
         added_specifications = self.heap_manager.reserve(
-            reservations,
+            () if self._workspace_group is not None else reservations,
             allow_resize=any(item.get("dispatch_mode", "push") == "push" or item.get("auto_tokens", False)
                              for item in active_specifications),
             initial_headroom=initial_headroom,
@@ -86,21 +106,38 @@ class _MegaMoeExecutionResources:
                 if transport == "udma":
                     moe_transport.require_queue_backend()
                 self.plan = self._initial_plan(tensor)
-                self.workspace = MegaMoeWorkspace(shared=shared)
-                self.workspace.transport_engine = self.spec.transport_engine
-                self.workspace.capacity_floor = self.heap_manager.bind(self.workspace, self.spec, specification)
-                self.workspace.heap_manager = self.heap_manager
-                self.spec = self.heap_manager.workspace_spec(self.workspace)
-                self._token_capacity = self.spec.local_num_tokens
+                if self._workspace_group is None:
+                    self.workspace = MegaMoeWorkspace(
+                        shared=shared, max_experts=self.spec.num_experts * (2 if specification.get("hot_replica") else 1),
+                    )
+                    self.workspace.transport_engine = self.spec.transport_engine
+                    self.workspace.capacity_floor = self.heap_manager.bind(
+                        self.workspace, self.spec, storage_specification,
+                    )
+                    self.workspace.heap_manager = self.heap_manager
+                else:
+                    self.workspace = self._workspace_group.workspace
+                physical = self.heap_manager.workspace_spec(self.workspace)
+                self.spec = physical if self._workspace_group is None else replace(
+                    self.spec, local_num_tokens=physical.local_num_tokens, receive_capacity=physical.receive_capacity,
+                )
+                self._token_capacity = physical.local_num_tokens
 
             _collective.collective_call(
                 construct, stage="MegaMoe resource construction", group=self.heap_manager.root_group,
             )
         except Exception:
-            self.heap_manager.rollback_reservations(added_specifications, self.workspace)
+            self.heap_manager.rollback_reservations(
+                added_specifications, self.workspace if self._workspace_group is None else None,
+            )
             if attached and not self.heap_manager.workspaces:
                 self.heap_manager.detach_runtime()
             raise
+        if key is not None:
+            if self._workspace_group is None:
+                self._workspace_group = _WorkspaceGroup(self.workspace)
+                groups[key] = self._workspace_group
+            self._workspace_group.owners.add(self)
         self._closed = False
         self._workspace_closed = False
         self.placement = None
@@ -177,7 +214,13 @@ class _MegaMoeExecutionResources:
         if self.placement is not None:
             self.placement.close()
         if not self._workspace_closed:
-            self.heap_manager.close_workspace(self.workspace)
+            group = self._workspace_group
+            if group is None or len(group.owners) == 1:
+                self.heap_manager.close_workspace(self.workspace)
+                if group is not None:
+                    _WORKSPACE_GROUPS[self.heap_manager].pop(self._workspace_key, None)
+            if group is not None:
+                group.owners.discard(self)
             self._workspace_closed = True
         self._plans.clear()
         self._closed = True

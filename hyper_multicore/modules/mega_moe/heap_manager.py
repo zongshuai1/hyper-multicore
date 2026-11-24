@@ -103,6 +103,8 @@ def _workspace_layout(
 ) -> _WorkspaceLayout:
     """Describe one MegaMoe symmetric workspace reservation."""
     physical = dict(specification)
+    if specification.get("hot_replica"):
+        physical["workspace_experts"] = 2 * specification["num_experts"]
     if token_capacity is not None:
         physical["local_num_tokens"] = token_capacity
     if capacity is None:

@@ -76,6 +76,7 @@ def test_bf16_token_bucket_preserves_bound_lowering_options():
     resources = bf16.BF16Resources.__new__(bf16.BF16Resources)
     resources.spec = MegaMoeSpec(512, 512, 128, 24, 8, 1.25, 8192, 4, None, 0, 24,
                                  batch_experts=True, nominal_schedule=True)
+    resources.workspace = SimpleNamespace(max_experts=resources.spec.num_experts)
     resources._token_capacity = 512
     resources._plans = {}
     with patch.object(bf16, 'build_mega_moe_plan', side_effect=lambda spec, _: SimpleNamespace(spec=spec)):

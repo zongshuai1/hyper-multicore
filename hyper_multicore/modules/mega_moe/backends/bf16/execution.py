@@ -79,7 +79,7 @@ def forward(
 
 def _save_replay_activations(record, spec, route, hidden: torch.Tensor, probs: torch.Tensor):
     """Reserve optional copies within the same per-device checkpoint budget."""
-    from hyper_multicore.modules.hot_replica.checkpoint import ActivationReservation  # pylint: disable=import-outside-toplevel
+    from hyper_multicore.modules.hot_replica.checkpoint import ActivationReservation, HostReplaySnapshot  # pylint: disable=import-outside-toplevel
 
     rows, hidden_size = hidden.shape
     required = (
@@ -95,8 +95,11 @@ def _save_replay_activations(record, spec, route, hidden: torch.Tensor, probs: t
         activation: torch.Tensor, mapping: torch.Tensor,
     ) -> None:
         """Retain owned tensors beyond the forward workspace lease."""
-        record.inputs = hidden.detach(), probs.detach()
-        record.input_versions = hidden._version, probs._version  # pylint: disable=protected-access
-        record.activation = output.detach().clone(), dispatch, up, activation, mapping, reservation
+        # Independent copies protect caller-owned values while the download runs.
+        tensors = (
+            hidden.detach().clone(), probs.detach().clone(), output.detach().clone(),
+            dispatch, up, activation, mapping,
+        )
+        record.offloaded = HostReplaySnapshot(tensors, reservation)
 
     return save

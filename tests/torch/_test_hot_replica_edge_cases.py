@@ -28,7 +28,7 @@ from torch.utils.checkpoint import checkpoint
 from hyper_multicore import MegaMoePlacementOptions, MegaMoeExperts, MegaMoeNumericsOptions, SwiGLUParameters
 from hyper_multicore.experimental import MegaMoeTuningOptions
 from hyper_multicore.modules.hot_replica.planner import HotReplicaPlanner
-from hyper_multicore.modules.hot_replica import mega_moe_adapter
+from hyper_multicore.modules.hot_replica import planner
 
 
 def relative(got: torch.Tensor, expected: torch.Tensor) -> float:
@@ -46,8 +46,8 @@ def _execute_graph(call, leaves, local_dy, mode):
     """Exercise the requested graph lifecycle with ordinary checkpointing."""
     stream = torch.npu.Stream() if mode == "cross_stream" else torch.npu.current_stream()
     stream.wait_stream(torch.npu.current_stream())
-    with patch.object(mega_moe_adapter, "placement_is_profitable", return_value=True), patch.object(
-        mega_moe_adapter, "placement_receive_limit", side_effect=lambda target, *_: target
+    with patch.object(planner, "placement_is_profitable", return_value=True), patch.object(
+        planner, "placement_receive_limit", side_effect=lambda target, *_: target
     ):
         if mode == "inference_first":
             with torch.inference_mode():
@@ -107,7 +107,7 @@ def _configurations():
     return [c for c in configs if len(c) == 5 and c[4] == mode] if mode else configs
 
 
-def main() -> None:
+def test_placement_edge_cases() -> None:
     """Run every requested geometry and graph lifecycle on two NPU ranks."""
     rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(rank)
@@ -178,4 +178,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    test_placement_edge_cases()

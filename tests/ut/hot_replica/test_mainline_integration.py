@@ -155,16 +155,13 @@ def test_failed_weight_publication_releases_bank():
     pool.release.assert_called_once()
 
 
-def test_child_resources_prevent_parent_cleanup():
+def test_shared_bank_prevents_parent_cleanup():
     parent = PlacementResources(Mock(), {}, False)
     parent.pool = Mock()
     parent.pool.can_close.return_value = False
     assert not parent.can_close()
     parent.pool.can_close.return_value = True
-    child = Mock()
-    child.can_close.return_value = False
-    parent.geometries[1] = child
-    assert not parent.can_close()
+    assert parent.can_close()
 
 
 def test_fp32_owner_gradient_reaches_native_reduction_without_rounding():
@@ -252,26 +249,27 @@ def test_rejected_transfer_cost_reuses_only_identical_count_snapshots():
         assert build.call_count == 1 and cost.call_count == 2
         assert owner.select(*arguments, planner=planner, host_rows=[[1, 2, 1, 3]]) is None
         assert build.call_count == 2 and cost.call_count == 4
-    assert owner.pool is None and not owner.geometries
+    assert owner.pool is None
 
 
-def test_bailing_source_bound_reserves_ordinary_and_virtual_storage():
-    """Budget both layout variants and one shared expert bank."""
+def test_bailing_source_bound_reserves_shared_route_storage():
+    """Budget shared route storage and one shared expert bank."""
     ordinary = {
         "ep_size": 8, "hidden_size": 2560, "intermediate_size": 768,
         "local_num_tokens": 128, "num_experts": 512, "top_k": 8,
         "initial_capacity_factor": 1.25, "auto_tokens": True, "apply_probs_before_fc2": True,
-        "hot_replica": True, "source_token_bound": 4096,
+        "hot_replica": True, "source_token_bound": 4096, "activation_parameters": SwiGLUParameters(),
     }
     entries, headroom = workspace_reservations(
         (ordinary, dict(ordinary, activation_parameters=SwiGLUParameters(clamp_limit=1.0))), torch.bfloat16, 24,
     )
-    assert [layout.receive_capacity for _, layout in entries] == [110208, 110208]
-    assert [layout.token_capacity for _, layout in entries] == [4096, 4096]
+    assert [layout.receive_capacity for _, layout in entries] == [110208]
+    assert [layout.token_capacity for _, layout in entries] == [4096]
     virtual = dict(ordinary, num_experts=1024, hot_replica=False, source_token_bound=None)
     virtual_bytes = _workspace_layout(virtual, torch.bfloat16, 42624, 4096).required_bytes
     bank_bytes = 6 * 64 * 2560 * 768 * torch.bfloat16.itemsize + 1024
-    assert headroom == 2 * virtual_bytes + bank_bytes
+    assert headroom == bank_bytes
+    assert all(layout.required_bytes >= virtual_bytes for _, layout in entries)
 
 
 def test_checkpoint_agrees_on_version_and_activation(monkeypatch):
@@ -493,3 +491,69 @@ def test_manifest_checks_custom_policy_settings():
     with patch.object(resource_module.dist, "all_gather_object", side_effect=mismatch):
         with pytest.raises(ValueError, match="configurations differ"):
             validate(owner, ({"planner_key": ("example", "Skew", "2.0")},))
+
+
+def test_placement_reuses_parent_workspace():
+    """A placement changes routing and weights, without a second token workspace."""
+    parent = Mock()
+    owner = PlacementResources(parent, {}, False)
+    pool, placement = Mock(), Mock()
+    with patch("hyper_multicore.modules.hot_replica.mega_moe_adapter._get_mega_bank", return_value=pool) as bank:
+        selected, actual, binding = owner.bind(torch.empty(0), placement)
+        assert selected is parent and actual is placement and binding.pool is pool
+        owner.bind(torch.empty(0), placement)
+        assert bank.call_count == 1
+
+
+def test_shared_workspace_keeps_layer_numerics_and_last_owner_cleanup():
+    """Sharing communication storage must not share SwiGLU settings or close it early."""
+    from dataclasses import replace
+    from hyper_multicore.modules.mega_moe import resources as common
+    from hyper_multicore.modules.mega_moe.backends.bf16.resources import BF16Resources
+    from hyper_multicore.modules.mega_moe.spec import MegaMoeSpec
+
+    base = MegaMoeSpec(128, 16, 8, 4, 2, 1.25, 256, 1, None, 0, 24, auto_tokens=True)
+    first = dict(ep_size=1, num_experts=4, hidden_size=16, intermediate_size=8,
+                 local_num_tokens=128, top_k=2, initial_capacity_factor=1.25, auto_tokens=True,
+                 hot_replica=True, source_token_bound=128, ep_group=None, activation_parameters=SwiGLUParameters())
+    second = dict(first, activation_parameters=SwiGLUParameters(clamp_limit=0.5))
+    manager = Mock(workspaces=[])
+    manager.bind.return_value = 256
+    manager.workspace_spec.return_value = base
+    manager.reserve.return_value = ()
+    manager.attach_runtime.return_value = False
+    tensor = torch.empty(128, 16, dtype=torch.bfloat16)
+    with (
+        patch("hyper_multicore.modules.hot_replica.capability.require_capability"),
+        patch.object(common, "_get_heap_manager", return_value=manager),
+        patch.object(common.dist, "is_initialized", return_value=False),
+        patch.object(common, "bind_mega_moe_spec",
+                     side_effect=lambda spec, _: replace(base, activation_parameters=spec["activation_parameters"])),
+    ):
+        a = BF16Resources(first, tensor, expert_weight_layout="EIO", shared=True,
+                          active_specifications=(first, second))
+        b = BF16Resources(second, tensor, expert_weight_layout="EIO", shared=True,
+                          active_specifications=(first, second))
+        assert a.workspace is b.workspace
+        assert a.spec.activation_parameters.clamp_limit is None and b.spec.activation_parameters.clamp_limit == 0.5
+        assert a._plans is not b._plans
+        assert manager.bind.call_count == 1
+        assert manager.reserve.call_args.args[0] == ()
+        a.close()
+        manager.close_workspace.assert_not_called()
+        b.close()
+        manager.close_workspace.assert_called_once_with(a.workspace)
+        c = BF16Resources(first, tensor, expert_weight_layout="EIO", shared=True,
+                          active_specifications=(first, second))
+        assert c.workspace is not a.workspace
+        c.close()
+
+
+def test_shared_workspace_preserves_ready_generation_address():
+    """Every logical expert count addresses the same persistent ready tail."""
+    from hyper_multicore.modules.mega_moe.backends.bf16.autograd import _plan_events
+    storage = torch.empty(128, dtype=torch.uint8)
+    workspace = SimpleNamespace(event_counter_bytes=96, prepare_event_counters=lambda **_: storage)
+    ordinary = _plan_events(workspace, SimpleNamespace(event_counter_bytes=32), forward=True)
+    virtual = _plan_events(workspace, SimpleNamespace(event_counter_bytes=64), forward=False)
+    assert ordinary[32:].data_ptr() == virtual[64:].data_ptr() == storage[96:].data_ptr()

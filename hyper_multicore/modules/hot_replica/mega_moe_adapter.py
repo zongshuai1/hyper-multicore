@@ -25,6 +25,7 @@ import torch
 
 from hyper_multicore.modules.mega_moe.heap_manager import _WorkspaceLayout, _workspace_layout
 from hyper_multicore.modules.mega_moe.spec import _align_capacity
+from hyper_multicore.modules.mega_moe.numerics import SwiGLUParameters
 
 from .checkpoint import is_checkpointing
 from .placement import ExpertPlacement, placement_receive_limit
@@ -61,23 +62,35 @@ def _bounded_receive(
     return _align_capacity(min(upper, max(ordinary, virtual))), virtual
 
 
+def workspace_key(specification: Mapping[str, Any]) -> tuple:
+    """Separate workspace geometry from the layer's SwiGLU computation."""
+    return tuple(sorted(
+        (key, SwiGLUParameters() if key == "activation_parameters" and isinstance(value, SwiGLUParameters) else value)
+        for key, value in specification.items()
+        if key != "ep_group"
+    ))
+
+
 def workspace_reservations(
     specifications: tuple[Mapping[str, Any], ...], dtype: torch.dtype, cube_cores: int,
 ) -> tuple[tuple[tuple[Mapping[str, Any], _WorkspaceLayout], ...], int]:
-    """Describe each ordinary layout and budget the later virtual binds once."""
+    """Reserve one workspace for both routes and a shared expert bank."""
     reservations = []
+    geometries = set()
     banks = set()
     headroom = 0
     for specification in specifications:
+        key = workspace_key(specification)
+        if key in geometries:
+            continue
+        geometries.add(key)
         bound = specification.get("source_token_bound")
         if bound is None:
             reservations.append((specification, _workspace_layout(specification, dtype)))
             continue
         source = _align_capacity(bound)
-        native, virtual = _bounded_receive(specification, source, dtype, cube_cores)
+        native, _ = _bounded_receive(specification, source, dtype, cube_cores)
         reservations.append((specification, _workspace_layout(specification, dtype, native, source)))
-        virtual_spec = {**specification, "num_experts": 2 * specification["num_experts"], "hot_replica": False, "source_token_bound": None, "planner_key": None}
-        headroom += _workspace_layout(virtual_spec, dtype, virtual, source).required_bytes
         local = specification["num_experts"] // specification["ep_size"]
         bank = local, specification["hidden_size"], specification["intermediate_size"]
         if bank not in banks:
@@ -132,7 +145,6 @@ class PlacementResources:
         self.specification = specification
         self.shared = shared
         self.pool = None
-        self.geometries = {}
         self.source_bound = specification.get("source_token_bound")
         self.statistics = {
             "invocations": 0, "placements": 0,
@@ -182,55 +194,17 @@ class PlacementResources:
         if placement is None:
             return None
         self.statistics["placements"] += 1
-        resources = self._geometry(hidden, placement)
-        binding = ExpertWeightBinding(self.pool, placement, self.parent.spec.expert_weight_layout)
-        return resources, placement, binding
-
-    def _geometry(self, hidden, placement):
-        """Cache only static BF16 geometry; retain mainline scheduling choices."""
-        # Imported lazily to avoid the BF16 resource / placement ownership cycle.
-        from hyper_multicore.modules.mega_moe.backends.bf16.resources import (  # pylint: disable=import-outside-toplevel
-            BF16Resources,
-        )  # pylint: disable=import-outside-toplevel
-
-        width = self.parent.spec.local_experts if self.source_bound is not None else placement.borrowed_capacity
-        if width in self.geometries:
-            return self.geometries[width]
         if self.pool is None:
             self.pool = _get_mega_bank(hidden, self.parent, self)
-        specification = {
-            **self.specification,
-            "hot_replica": False, "source_token_bound": None, "planner_key": None,
-            "num_experts": self.parent.spec.ep_size * (self.parent.spec.local_experts + width),
-        }
-        layout = None
-        if self.source_bound is not None:
-            source = _align_capacity(self.source_bound)
-            _, virtual = _bounded_receive(self.specification, source, hidden.dtype, self.parent.spec.num_cube_cores)
-            layout = _workspace_layout(
-                specification, hidden.dtype, max(virtual, _align_capacity(placement.receive_capacity)), source
-            )
-        resources = BF16Resources(
-            specification,
-            hidden,
-            expert_weight_layout=self.parent.spec.expert_weight_layout,
-            shared=self.shared,
-            active_specifications=(specification,),
-            workspace_layout=layout,
-        )
-        self.geometries[width] = resources
-        return resources
+        binding = ExpertWeightBinding(self.pool, placement, self.parent.spec.expert_weight_layout)
+        return self.parent, placement, binding
 
     def can_close(self) -> bool:
-        """Include every owned child workspace and retained bank consumer."""
-        return (self.pool is None or self.pool.can_close()) and all(
-            resource.can_close() for resource in self.geometries.values()
-        )
+        """Check retained bank consumers; the parent owns the shared workspace."""
+        return self.pool is None or self.pool.can_close()
 
     def close(self) -> None:
         """Drain child resources through the existing root heap lifecycle."""
-        for resource in self.geometries.values():
-            resource.close()
         if self.pool is not None:
             manager = self.parent.heap_manager
             with manager.access():

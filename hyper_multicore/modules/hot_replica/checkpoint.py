@@ -40,8 +40,82 @@ class ReplayRecord:
     inputs: tuple[torch.Tensor, torch.Tensor] | None = None
     input_versions: tuple[int, int] | None = None
     activation: Any = None
+    offloaded: Any = None
     allow_activation: bool = False
     weight_binding: Any = None
+
+
+class HostReplaySnapshot:
+    """Keep replay activations in pinned host memory between block executions."""
+
+    streams: ClassVar[dict] = {}
+
+    def __init__(self, tensors: tuple[torch.Tensor, ...], reservation: Any) -> None:
+        self.download = None
+        self.upload = None
+        self.device = tensors[0].device
+        self.reservation = reservation
+        self.host = tuple(torch.empty(
+            tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True,
+        ) for tensor in tensors)
+        stream = self.streams.get(self.device)
+        if stream is None:
+            stream = self.streams[self.device] = torch.npu.Stream(device=self.device)
+        self.stream = stream
+        self.download = torch.npu.Event()
+        self.upload = None
+        self.loaded = None
+        current = torch.npu.current_stream(self.device)
+        self.stream.wait_stream(current)
+        with torch.npu.stream(self.stream):
+            for target, source in zip(self.host, tensors):
+                target.copy_(source, non_blocking=True)
+                source.record_stream(self.stream)
+            self.download.record(self.stream)
+
+    def prefetch(self) -> None:
+        """Submit restoration before attention and routing are recomputed."""
+        if self.loaded is not None:
+            return
+        current = torch.npu.current_stream(self.device)
+        # Allocate from the compute stream's pool; a separate allocation stream
+        # otherwise retains another set of device blocks between replays.
+        self.loaded = tuple(torch.empty(
+            tensor.shape, dtype=tensor.dtype, device=self.device,
+        ) for tensor in self.host)
+        self.stream.wait_stream(current)
+        with torch.npu.stream(self.stream):
+            self.stream.wait_event(self.download)
+            for target, source in zip(self.loaded, self.host):
+                target.copy_(source, non_blocking=True)
+                target.record_stream(self.stream)
+            self.upload = torch.npu.Event()
+            self.upload.record(self.stream)
+
+    def restore(self, record: ReplayRecord) -> None:
+        """Make restored values available to exact replay validation."""
+        self.prefetch()
+        current = torch.npu.current_stream(self.device)
+        current.wait_event(self.upload)
+        for tensor in self.loaded:
+            tensor.record_stream(current)
+        hidden, probs, output, dispatch, up, activation, mapping = self.loaded
+        record.inputs = hidden, probs
+        record.input_versions = hidden._version, probs._version
+        record.activation = output, dispatch, up, activation, mapping, self.reservation
+
+    def release(self, record: ReplayRecord) -> None:
+        """Release restored storage after recomputation transfers it to autograd."""
+        record.inputs = None
+        record.activation = None
+        self.loaded = None
+
+    def __del__(self):
+        # Pinned sources must outlive asynchronous uploads, including fallbacks.
+        if self.upload is not None:
+            self.upload.synchronize()
+        if self.download is not None:
+            self.download.synchronize()
 
 
 @dataclass
@@ -76,11 +150,18 @@ class ReplayCheckpoint:
         token = _ACTIVE.set(state)
         try:
             if replay and state.same_parameters and self.prepare_replay and len(self.records) == 1:
-                binding = self.records[0].weight_binding
+                record = self.records[0]
+                if record.offloaded is not None:
+                    record.offloaded.prefetch()
+                binding = record.weight_binding
                 if binding is not None:
                     binding.prepare_replay()
             yield
         finally:
+            if replay:
+                for record in self.records:
+                    if record.offloaded is not None:
+                        record.offloaded.release(record)
             _ACTIVE.reset(token)
 
 
@@ -138,6 +219,8 @@ def agree_replay(
         and record.stream == torch.npu.current_stream(hidden.device)
         and scope is not None and scope.same_parameters
     )
+    if valid and record.offloaded is not None:
+        record.offloaded.restore(record)
     with torch.no_grad():
         if valid:
             same_ids = (ids == record.ids).all()

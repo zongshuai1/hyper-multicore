@@ -75,6 +75,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         resources.spec = MegaMoeSpec(capacity, 16, 8, 4, 2, None, capacity * 2, 1, None, 0, 24,
                                     max_local_num_tokens=None if automatic else capacity,
                                     auto_tokens=automatic, dispatch_mode=mode)
+        resources.workspace = Mock(max_experts=resources.spec.num_experts)
         resources._token_capacity = capacity
         resources._plans = {}
         return resources
@@ -186,7 +187,7 @@ class TestMegaMoeExperts(unittest.TestCase):
             with self.subTest(mode=mode, layout=layout):
                 resources = self._cache_resources(128, automatic=True, mode=mode)
                 resources.spec = replace(resources.spec, expert_weight_layout=layout)
-                resources.workspace = Mock()
+                resources.workspace = Mock(max_experts=resources.spec.num_experts)
                 resources.heap_manager = Mock()
                 physical = replace(resources.spec, local_num_tokens=4096, receive_capacity=32768)
                 resources.heap_manager.ensure_token_capacity.return_value = physical
@@ -991,7 +992,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         bound_spec = SimpleNamespace(ep_group=root_group, ep_size=1, local_num_tokens=128,
                                      dispatch_mode="push", max_local_num_tokens=None,
                                      dynamic_tokens=False, auto_tokens=False, transport_engine="mte", ready_depth=0,
-                                     partial_weight_grad_dtype=None)
+                                     partial_weight_grad_dtype=None, num_experts=4)
         workspace = Mock()
         manager = Mock(root_group=root_group, heap_bytes=1024, epoch=0, workspaces=[], growth_records=[])
         manager.reserve.return_value = ({},)
@@ -1159,6 +1160,7 @@ class TestMegaMoeExperts(unittest.TestCase):
         )
         resources.workspace = Mock()
         resources.placement = None
+        resources._workspace_group = None
         resources._workspace_closed = False  # pylint: disable=protected-access
         resources.heap_manager = Mock()
         resources._plans = OrderedDict()
